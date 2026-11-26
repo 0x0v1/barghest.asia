@@ -1,0 +1,198 @@
+---
+title: "MESH v2 released, now MESHadb"
+pubDate: 2026-11-23
+description: "MESH is now MESHadb. Version 2 replaces the Tailscale fork and control plane with MESHnet: pair a device with an address and a PIN, then run ADB over it."
+authors:
+    - name: Dave Woodhouse
+    - name: Ovi Liber
+image:
+    source: "@assets/images/blog/meshv2-blue.png"
+    alt: "Artwork for the MESH v2 release"
+---
+
+Image attribution: Art work by Becky Mackay for BARGHEST. Digital art is by [SHOCKHAM](https://shockham.com/).
+
+____
+
+**MESH is now MESHadb, and version 2 is here.** This release rebuilds how devices connect, dropping the Tailscale fork and its control plane in favour of [MESHnet](https://github.com/BARGHEST-ngo/MESHnet), an ephemeral, peer-to-peer connection that needs no accounts and no server to run. You pair a device with an address and a six-digit PIN, and from then on ADB talks to the phone as if it were on your desk. Before getting to what changed, it is worth explaining why MESHadb exists at all.
+
+## Where MESHadb came from
+
+MESHadb started from frontline work with human rights defenders in East Asia. We needed a way to reach a device remotely over ADB and monitor its network traffic, often a phone that was nowhere near us or near any analyst. When our team ran earlier helplines in Korea, we solved this with [Tailscale](https://tailscale.com/), which builds a mesh VPN between devices where traffic is [WireGuard](https://www.wireguard.com/) end-to-end encrypted. Where it can, Tailscale establishes a direct peer-to-peer connection over UDP using hole punching, and where that fails it relays the encrypted WireGuard packets over the open-source [DERP](https://tailscale.com/kb/1232/derp-servers) protocol, which runs over HTTPS and TCP. That fallback is what made it usable in the field, because a relay that looks like ordinary web traffic survives networks that a raw UDP tunnel cannot.
+
+The fallback mattered because WireGuard on its own is fragile in hostile networks: it speaks only UDP, and UDP is the first thing restrictive networks degrade or block. In our field work, we saw WireGuard outright blocked or disrupted in countries like [Iran](https://www.usenix.org/conference/usenixsecurity25/presentation/tai), [Russia](https://torrentfreak.com/russia-blocks-167-vpns-steps-up-openvpn-wireguard-disruption-231031/), and [China](https://geneva.cs.umd.edu/posts/fully-encrypted-traffic/en/), so a plain WireGuard tunnel in those places tends to fail outright.
+
+On devices with Wireless debugging, available on Android 11 and later, this setup meant we could take logical acquisitions without physical proximity to the phone, then run tools like [MVT](https://github.com/mvt-project/mvt) and pull APKs for analysis. We ran the coordination server with [Headscale](https://github.com/juanfont/headscale), an open-source control plane for Tailscale, so the whole thing needed only a VPS.
+
+As we worked, demand grew for the same capability well beyond our own cases. It came from forensics, from the device modding community around XDA, and from security researchers who wanted to reach devices for work that only makes sense on real hardware attached to a real network. That includes carrier-specific services and provisioning daemons, baseband attack surfaces, and radio bands and technologies that are deployed only in certain regions, such as US-only bands. Some of it cannot be done at all without a device in the target country: Russia's state messenger MAX, for example, ships a different build inside Russia and gates its behaviour on client IP, device location, VPN interfaces, timezone and SIM identifiers, with a backend that is [unreachable from non-Russian IPs](https://arxiv.org/html/2609.11814v1), so studying it meaningfully needs a device on a Russian residential network. More and more situations came up where someone could not get expert support simply because the device was not near the expert, or not near another computer. Through a partner helpline, one such case involved an activist in prison. It became clear that a wider community needed this, so we obtained funding from the [Open Technology Fund](https://www.opentech.fund/) to incubate a dedicated tool.
+
+We began by forking [Tailscale](https://tailscale.com/) and customising it, building a package that bundled [Headscale](https://github.com/juanfont/headscale) together with a container for the analyst to pull acquisition files, with tools such as [MVT](https://github.com/mvt-project/mvt) included. Tailscale's infrastructure and Android app depended on their SSO-backed control plane, so we had to build our own, which we did. After incubating this we had a toolset that worked but was rough, clunky and required a lot of user setup, with most of its friction coming from the need to maintain a fork of Tailscale. Having proven the idea, and with users running it in the field, we decided it was time to move off Tailscale's infrastructure and off a control plane entirely, with a focus on making the tool even simpler to use.
+
+## MESHnet: connection without a control plane
+
+That move is [MESHnet](https://github.com/BARGHEST-ngo/MESHnet), an open protocol for peer-to-peer first, end-to-end encrypted connections between devices.
+
+MESHnet lets one device reach another with an address and a six-digit PIN, with no accounts and no coordination server. One of the two devices is the Authority and issues the PIN; the other is the Peer and presents it. Both roles sit on the connecting devices themselves, so no third-party server stands between them. The session gets new keys every time it starts, a PIN works once and expires after ten minutes, and the address does not contain the device's IP, so a leaked address does not reveal where the device is.
+
+The connection runs inside a WireGuard tunnel, giving MESHnet WireGuard's fast, modern, end-to-end encrypted transport, and on top of that it adds the connectivity WireGuard lacks on its own:
+
+- **Peer-to-peer first.** The two devices try a direct UDP connection with NAT traversal on both sides, so there are no open ports and no router changes.
+- **HTTPS relay fallback.** If UDP or WireGuard is blocked, traffic falls back to a relay over HTTPS on TCP port 443, still end-to-end encrypted. To the network in between it looks like an ordinary HTTPS connection, and the relay carries packets without being able to read them.
+- **Ephemeral.** New keys on every start, single-use PINs, and nothing left running to fingerprint.
+
+Access is explicit. The Peer accepts or refuses each stream the Authority requests by name, for example an `adb` stream, and traffic forwarding stays off until it is turned on. MESHnet is not an anonymity tool, since relays can still see IP addresses, timing, and data volume, and once connected each device can learn the other's address.
+
+Building this as an open protocol, rather than wiring the connection logic straight into MESHadb, means the same dial-with-an-address-and-a-PIN method can be reused in other tools. MESHnet is a small Go library, and it already powers [MESHdrop](https://github.com/BARGHEST-ngo/MESHdrop), a separate tool for private peer-to-peer file transfer. Anyone building software that needs two devices to reach each other across hostile networks can build on the same protocol instead of reinventing the connection layer, and MESHadb is simply the first forensics tool to do so.
+
+## What's new in version 2
+
+Version 2 integrates MESHnet into MESHadb ([PR #388](https://github.com/BARGHEST-ngo/MESHadb/pull/388), now merged into main), and the latest APKs are available on [Google Play](https://play.google.com/store/apps/details?id=com.barghest.mesh) and [F-Droid](https://f-droid.org/en/packages/com.barghest.mesh/). The change is large: it removes the vendored Tailscale client from the Android app and tears out the entire control-plane web UI, the Headscale config, and the node-provisioning service, replacing all of it with a direct MESHnet pairing. What this buys you:
+
+- **No VPS and no hardware.** A connection needs only two things, an Authority node and a client, and for forensics the Authority is simply the analyst's own laptop. There is nothing else to stand up, nothing to host, and nothing left running between sessions.
+- **No server to run.** No control plane, no Headscale, no accounts, and no node enrolment to make two devices talk.
+- **No public domain to spin up.** The old control plane had to be reachable from the internet, which meant hosting a public domain and a reverse proxy, or a tunnelling service, to expose it. Version 2 drops that entirely, since both ends dial out to a relay and nothing needs an inbound address.
+- **Lower friction.** Share an address and a PIN out of band, for example over Signal, and connect.
+- **Still censorship-resistant.** Peer-to-peer when the network allows it, HTTPS relay over port 443 when it does not, and no Tailscale fork to keep in sync.
+- **Still ephemeral and analyst-controlled.** Bring a device online, collect, then tear the session down.
+
+It is worth comparing this to a plain WireGuard setup for the same job. WireGuard needs a reachable endpoint, which in practice means a server with a public IP and an open UDP port, plus keys generated and copied to both sides and an address plan for the tunnel. Someone has to run and maintain that box, and its open port is a fixed target to find and block. MESHadb has none of it: no public endpoint, no port to forward, no keys to distribute, and nothing persistent for a censor to fingerprint.
+
+The rest of this post walks through the workflow end to end: connect, pair the device for wireless debugging, work in an ADB shell, forward and capture its traffic, then collect with AndroidQF.
+
+## Connecting
+
+Connecting is a pairing, not a configuration. Starting the CLI with `task analyst` brings up a MESHnet server that prints a MESH address and a QR code, then drops you at the `meshcli>` prompt. Run `pin` for a one-time six-digit PIN, and on the phone open the MESHadb app, start a session, scan or upload the QR code and enter the PIN. There are no keys to copy and no endpoints to configure.
+
+<figure class="fig-demo">
+  <img src="/blog/mesh-connect.gif" alt="Starting the MESHadb CLI, which prints a MESH address, a QR code and a one-time PIN, with the phone app waiting to start a session" />
+  <figcaption>Starting the CLI prints a MESH address, a QR code and the <code>meshcli&gt;</code> prompt. <code>pin</code> issues a one-time PIN, and the phone scans the QR and joins. The tunnel comes up peer-to-peer where the network allows it, and over an HTTPS relay where it does not.</figcaption>
+</figure>
+
+## Pairing a device for wireless debugging
+
+To run ADB over the connection, the phone needs Wireless debugging, which Android offers from version 11 onward. With the device connected, run `adbpair`, then on the phone turn on Wireless debugging and tap *Pair device with pairing code*. Android shows a six-digit pairing code and a port, and you type both into the prompt. From there `adbpair` opens a local port and bridges it, through the tunnel, to the phone's debugging port, so `adb` connects to what looks like a device on your own machine.
+
+<figure class="fig-demo">
+  <img src="/blog/mesh-adbpair.gif" alt="Running adbpair and entering the Android wireless-debugging pairing code and port shown on the phone" />
+  <figcaption>Enter the pairing code and port Android shows under <em>Pair device with pairing code</em>. After this, <code>adb</code> talks to the phone as if it were plugged in.</figcaption>
+</figure>
+
+## ADB shell
+
+Once pairing is done, run `adb shell` straight from the `meshcli>` prompt. The `adb` command runs any adb invocation against the paired device, with no second terminal and no device to select by hand.
+
+```console
+meshcli> adb shell
+# an interactive shell on the remote phone; leave it with 'exit' or Ctrl-D
+
+meshcli> adb shell pm list packages
+meshcli> adb logcat
+```
+
+For security research this is often the whole point, because a shell on real hardware on a real network reaches things an emulator or an out-of-country device cannot: the device's baseband and radio stack, the carrier packages and provisioning daemons the operator pushed, and region-locked apps are all there to inspect.
+
+It matters for forensics too: an acquisition is a point-in-time snapshot, not a live process, so anything that only exists at runtime is out of reach. On a rooted device a live shell lets you attach to and instrument a running process over the mesh-forwarded ADB. The usual tool is [Frida](https://frida.re/); on hardened aarch64, where MTE, BTI, PAC and no-execmem can stop it injecting, [arsp](https://github.com/0x0v1/arsp) calls a native function directly on a thread stopped under lldb-server instead.
+
+```console
+# Frida, over the mesh exactly as it would run locally
+$ frida-trace -D pixel-6a -i 'SSL_read*' -i 'SSL_write*' com.example.app
+
+# arsp, when Frida cannot inject on hardened (MTE/PAC/BTI) aarch64
+$ adb forward tcp:1234 tcp:1234
+$ adb shell su -c 'lldb-server gdbserver :1234 --attach <pid>'
+$ arsp call -addr 127.0.0.1:1234 -pc 0x7000001234 -args 1,0x4141
+```
+
+Both run against a phone you never had to be in the same country as, over the same forwarded ADB connection.
+
+## Network monitoring and packet capture
+
+Network monitoring needs none of the ADB setup above. There is no Wireless debugging to turn on and no device to pair: as soon as the phone has joined the mesh with an address and a PIN, you can be getting a packet capture of its traffic in a matter of seconds. Forwarding is off by default, so turning it on sends the device's internet traffic out through the authority node, which becomes an exit node for the device, and from there the traffic is yours to record. With forwarding on, `capture` writes a PCAP by running `tcpdump` in the background.
+
+```console
+meshcli> forward on
+requested Pixel 6a to enable network forwarding on
+
+meshcli> capture start
+capturing Pixel 6a's traffic to ~/mesh-acquisitions/pixel-6a/capture.pcap
+run 'forward on' if it isn't already, and 'capture stop' when done
+
+# ... the device runs while you capture ...
+
+meshcli> capture stop
+capture saved to ~/mesh-acquisitions/pixel-6a/capture.pcap
+```
+
+A capture from a device's real network supports several kinds of work:
+
+- **IOC hunting on a suspected-compromised phone.** The PCAP records every IP and domain the device reached, so beaconing to known-malicious infrastructure or a quiet connection to a command-and-control host shows up in the traffic even when the implant itself is trying to stay hidden on the device.
+- **Censorship monitoring.** Running the capture from inside the affected network shows what is blocked, throttled or tampered with, measured from the vantage point that actually matters rather than from outside it.
+- **App and traffic analysis.** You see exactly what an app sends on its real network and to whom, which is often where region-locked or state-backed apps reveal how they behave.
+
+Because the device's traffic exits through the authority node, it also leaves from that node's public IP. Running a VPN on the authority node before turning forwarding on keeps your real public IP off the device's traffic, so the destinations the device reaches, and anyone watching its egress, see the VPN's exit rather than your address. It also lets you choose where that traffic appears to come from, which is what makes the exit-node path useful for circumvention: a device on a censored network gets a way out through a location you trust, and can reach services that are blocked or geo-restricted where it actually sits.
+
+This composes cleanly because of how the pieces are layered. The mesh only carries the device to the authority node, and that node's internet egress is a separate, ordinary hop, so a VPN on the authority node sits on top of it with no nested-tunnel routing to untangle. A plain WireGuard tunnel, by contrast, is both the transport and the exit at once, which ties its exit to the tunnel endpoint and turns stacking another VPN into a matter of nesting tunnels.
+
+The PCAP lands alongside the rest of the acquisition, ready to open in Wireshark. Device names and paths above are illustrative.
+
+## Collecting with AndroidQF
+
+For a full acquisition, `adbcollect` runs an [AndroidQF](https://github.com/mvt-project/androidqf) collection over the mesh connection. The output is in the format MVT expects, written to `~/mesh-acquisitions` on your computer.
+
+```console
+meshcli> adbcollect
+meshcli> adbcollect --module BackupTar
+meshcli> adbcollect --output ~/mesh-acquisitions/case-01
+```
+
+The result is a standard AndroidQF acquisition pulled from a phone you never touched, over a connection that needed no control plane and no open ports, and that falls back to HTTPS when the network blocks the direct path. [WARD](https://github.com/BARGHEST-ngo/WARD), our companion analysis tool, will be integrated into MESHadb soon, so acquisitions can be run through it directly from the mesh.
+
+When you are finished, `adbclean` clears the shell-accessible logs the session left on the device and `adbdisable` turns developer mode back off. Run them in that order, and only after the acquisition.
+
+## Responding in time
+
+Our goal is to give experts a way to investigate a device fully and immediately, from anywhere: to pull forensic data and work the device over ADB remotely. Alongside that, to monitor and capture its network traffic, during the examination or over a longer period, so that every base is covered.
+
+In one example of MESHadb, a human rights defender had their phone seized and returned while crossing a Russian border, and a forensic analyst ran a remote, non-root MVT acquisition within the hour, while the defender was still travelling and nowhere near a lab. Because it came so fast, the acquisition still held traces that decay quickly, and from them the analyst [found](https://barghest.asia/research/pbap-device-seizure-sorm/) that the officers had used Bluetooth PBAP to read the device's contacts and call history during the seizure, a government data-collection method documented in the context of Russia's SORM.
+
+Response time is the real bottleneck, because Android device log buffers are small and rotate quickly, so the freshest evidence is often gone within hours and a snapshot taken days later has little left to find. iVerify's 2026 [Advanced Mobile Threat Report](https://learn.iverify.com/hubfs/AMTR/iVerify-Advanced-Mobile-Threat-Report-2026.pdf) frames this as "a race against the clock" and states plainly that "Speed decides the outcome for modern spyware investigations." In their own notification cases, "the evidence that would have given us confidence was gone by the time we looked."
+
+Closing that gap takes tooling built for immediate, remote incident response, and the FOSS mobile forensics tools available have historically not been built around reaching a device and getting hands on its data fast. The [PiRogue Tool Suite](https://pts-project.org/) is a notable exception that has contributed a great deal to this space, getting analysts hands on data faster, and one we recommend if it fits your use case. [BugBane](https://github.com/osservatorionessuno/bugbane), from Osservatorio Nessuno, is another answer to the same need: an open-source app that scans a device against publicly known indicators of compromise and runs an AndroidQF collection, so a person can check their own phone and hand the evidence to a trusted organisation.
+
+Companies like iVerify, who sell on-device logging technologies, argue that it is essential. That is true to a point, but the limitations are significant. An unprivileged Android app is sandboxed, so on a device with no root it cannot see the privileged areas where an escalated implant hides, exactly the safe harbour a detection APK cannot reach. Google's Pixel Intrusion Logging is a significant step forward. Built with [Amnesty International's Security Lab](https://securitylab.amnesty.org/latest/2026/05/android-intrusion-logging-as-a-new-source-of-data-for-consensual-forensic-analysis/), it gives at-risk users tamper-resistant, encrypted logs that spyware cannot quietly erase, archived to their Google account. That is genuinely valuable work. It is not, though, a democratic solution for Android: it runs on the enterprise [security- and network-logging APIs](https://developer.android.com/reference/android/app/admin/DevicePolicyManager) built since 2016 and 2017 to let a company audit its own devices, so it records a fixed set of events (app installs, ADB connections, DNS lookups), not the broader system state, and it has to be turned on before an incident. For now it is also Pixel-only, [around 1% of the global smartphone market](https://www.idc.com/resource-center/blog/googles-pixel-strategy-isnt-about-winning-share/), on Android 16+, with the records kept in your Google account. The open-source [Crumbles](https://github.com/google/crumbles) is more reasonable, since it is not locked to Pixel on Android 16+, but it needs a factory-reset device with no accounts and runs on the same APIs, so without known or proprietary IOCs to match it still will not catch sophisticated spyware. The democratic answer is device sovereignty, and it is what we should be demanding. That means local administrator rights over the hardware we own, and open, EDR-grade logging that security teams can build on. Decade-old enterprise logging APIs with tamper-evidence added are not that.
+
+So we make do with what we have, logical acquisition data, the part ADB can reach without root; and because that data is so volatile, both speed and frequency matter. When a compromise may be live, network monitoring matters just as much, since a packet capture taken on the spot can catch an implant beaconing to its command-and-control as it happens. MESHadb attacks that bottleneck directly: an analyst can reach a device under investigation, remotely and inside the window that matters, capture its live traffic and pull an acquisition from it. There is no infrastructure to stand up or configure, just the analyst's own device and the recipient's phone. The friction on the person holding the phone is minimal too: they install the app, turn on wireless debugging, and read out the pairing code.
+
+## Getting MESHadb and MESHnet
+
+### MESHadb
+
+MESHadb is in public beta and under active development, and some technical expertise for the authority node is required. The app is on Google Play and F-Droid (F-Droid release coming in the next few days).
+
+- **Repository:** [github.com/BARGHEST-ngo/MESHadb](https://github.com/BARGHEST-ngo/MESHadb)
+- **Documentation:** [docs.meshforensics.org](https://docs.meshforensics.org/)
+
+<div class="app-badges">
+  <a href="https://play.google.com/store/apps/details?id=com.barghest.mesh" rel="noopener"><img src="/blog/badge-google-play.png" alt="Get MESHadb on Google Play" /></a>
+  <a href="https://f-droid.org/en/packages/com.barghest.mesh/" rel="noopener"><img src="/blog/badge-fdroid.png" alt="Get MESHadb on F-Droid" /></a>
+</div>
+
+### MESHnet
+
+MESHnet is the open, peer-to-peer protocol underneath MESHadb.
+
+- **Repository:** [github.com/BARGHEST-ngo/MESHnet](https://github.com/BARGHEST-ngo/MESHnet)
+
+If you are building tools on top of WireGuard, consider building on MESHnet and contributing back to it. WireGuard gives you fast, modern, end-to-end encrypted transport, which is exactly why so many tools reach for it, but on its own it is noisy against deep packet inspection. It speaks only UDP, and its handshake is distinctive enough that the censorship systems in places like Iran, Russia and China can fingerprint and block it, however strong the cryptography underneath.
+
+MESHnet keeps WireGuard's encryption and adds the layer it lacks: peer-to-peer connectivity with NAT traversal, and, when the direct path is blocked, a fallback over an HTTPS relay on port 443 that looks like ordinary web traffic. That is what makes it useful for circumvention, since a connection that blends into normal HTTPS survives networks where a raw WireGuard tunnel simply stops. For a tool developer it means censorship-resistant connectivity without having to build and maintain that layer yourself.
+
+MESHnet is a small Go library today, and we would love to work with more tool developers to grow it into something others can build on reliably. We are also building hardened DERP relay infrastructure through the first half of 2027, so the relay fallback becomes something tools can depend on rather than stand up alone. If you are working in this space, come and build with us.
+
+____
+
+MESHadb is supported by the [Open Technology Fund](https://www.opentech.fund/) to enable consensual remote forensics of spyware and surveillance targeting human rights defenders. It is licensed under AGPL-3.0-or-later. Please report security issues privately to [BARGHEST](https://barghest.asia) rather than in a public issue.
+
+<div class="otf-logo">
+  <a href="https://www.opentech.fund/" rel="noopener"><img src="/blog/otf-logo.png" alt="Open Technology Fund" /></a>
+</div>
